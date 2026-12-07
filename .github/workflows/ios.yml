@@ -12,11 +12,11 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 150
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
       - name: Prepare build log
         run: |
@@ -33,11 +33,12 @@ jobs:
             exit 0
           fi
           cd tools/download-harness
-          ./run.sh
+          chmod +x run.sh 2>/dev/null || true
+          bash ./run.sh
 
       - name: Upload regression logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: regression-logs
           path: tools/download-harness/.harness_tmp/
@@ -47,7 +48,9 @@ jobs:
       - name: Select latest Xcode
         run: |
           LATEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $LATEST"
           sudo xcode-select -s "$LATEST"
+          xcodebuild -version
 
       - name: Check SwiftPM package references
         run: |
@@ -69,11 +72,23 @@ jobs:
         if: steps.spm-cache.outputs.cache-hit != 'true'
         run: rm -f build/SourcePackages/workspace-state.json
 
+      - name: Resolve SwiftPM dependencies
+        run: |
+          set -o pipefail
+          xcodebuild -project APP.xcodeproj -scheme APP -resolvePackageDependencies \
+            -derivedDataPath build 2>&1 | tee -a /tmp/app_build.log
+
       - name: Compile
         run: make
 
+      - name: Verify artifact
+        run: |
+          ls -la APP.ipa
+          unzip -l APP.ipa | head -20
+          unzip -l APP.ipa | grep -c "Payload/APP.app/APP" || true
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: APP
           path: APP.ipa
@@ -82,7 +97,7 @@ jobs:
 
       - name: Upload build log
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: build-log
           path: /tmp/app_build.log
