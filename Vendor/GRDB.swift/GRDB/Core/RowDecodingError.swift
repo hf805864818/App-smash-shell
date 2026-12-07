@@ -1,0 +1,233 @@
+
+#if GRDBCIPHER 
+import SQLCipher
+#elseif GRDBFRAMEWORK 
+import SQLite3
+#elseif GRDBCUSTOMSQLITE 
+#elseif SQLCipher
+import SQLCipher
+#else 
+import GRDBSQLite
+#endif
+
+
+@usableFromInline
+enum RowKey: Hashable, Sendable {
+    
+    case columnName(String)
+    
+    
+    case columnIndex(Int)
+    
+    
+    case scope(String)
+    
+    
+    case prefetchKey(String)
+}
+
+
+
+
+
+
+
+
+
+
+public struct RowDecodingError: Error {
+    enum Impl {
+        case keyNotFound(RowKey, Context)
+        case valueMismatch(Any.Type, Context)
+    }
+    
+    @usableFromInline
+    struct Context: CustomDebugStringConvertible, Sendable {
+        
+        @usableFromInline
+        let debugDescription: String
+        
+        let rowImpl: ArrayRowImpl 
+        
+        
+        var row: Row { Row(impl: rowImpl) }
+        
+        
+        let key: RowKey?
+        
+        
+        let sql: String?
+        
+        
+        let statementArguments: StatementArguments?
+        
+        init(decodingContext: RowDecodingContext, debugDescription: String) {
+            self.debugDescription = debugDescription
+            self.rowImpl = ArrayRowImpl(columns: decodingContext.row)
+            self.key = decodingContext.key
+            self.sql = decodingContext.sql
+            self.statementArguments = decodingContext.statementArguments
+        }
+    }
+    
+    var impl: Impl
+    var context: Context {
+        switch impl {
+        case .keyNotFound(_, let context),
+             .valueMismatch(_, let context):
+            return context
+        }
+    }
+    
+    static func valueMismatch(_ type: Any.Type, _ context: Context) -> Self {
+        self.init(impl: .valueMismatch(type, context))
+    }
+    
+    
+    
+    static func valueMismatch(
+        _ type: Any.Type,
+        context: RowDecodingContext,
+        databaseValue: DatabaseValue)
+    -> Self
+    {
+        let context = RowDecodingError.Context(decodingContext: context, debugDescription: """
+            could not decode \(type) from database value \(databaseValue)
+            """)
+        return self.init(impl: .valueMismatch(type, context))
+    }
+    
+    
+    
+    @usableFromInline
+    static func valueMismatch(
+        _ type: Any.Type,
+        sqliteStatement: SQLiteStatement,
+        index: CInt,
+        context: RowDecodingContext)
+    -> Self
+    {
+        valueMismatch(
+            type,
+            context: context,
+            databaseValue: DatabaseValue(sqliteStatement: sqliteStatement, index: index))
+    }
+    
+    
+    
+    static func valueMismatch(
+        _ type: Any.Type,
+        statement: Statement,
+        index: Int)
+    -> Self
+    {
+        valueMismatch(
+            type,
+            context: RowDecodingContext(statement: statement, index: index),
+            databaseValue: DatabaseValue(sqliteStatement: statement.sqliteStatement, index: CInt(index)))
+    }
+    
+    
+    
+    @usableFromInline
+    static func columnNotFound(_ columnName: String, context: RowDecodingContext) -> Self {
+        self.init(impl: .keyNotFound(
+            .columnName(columnName),
+            RowDecodingError.Context(decodingContext: context, debugDescription: """
+                column not found: \(String(reflecting: columnName))
+                """)))
+    }
+    
+    static func keyNotFound(_ rowKey: RowKey, _ context: Context) -> Self {
+        self.init(impl: .keyNotFound(rowKey, context))
+    }
+}
+
+@usableFromInline
+struct RowDecodingContext {
+    
+    let row: Row
+    
+    let key: RowKey?
+    
+    
+    let sql: String?
+    
+    
+    let statementArguments: StatementArguments?
+    
+    @usableFromInline
+    init(row: Row, key: RowKey? = nil) {
+        if let statement = row.statement {
+            self.key = key
+            self.row = row.copy()
+            self.sql = statement.sql
+            self.statementArguments = statement.arguments
+        } else if let sqliteStatement = row.sqliteStatement {
+            self.key = key
+            self.row = row.copy()
+            self.sql = String(cString: sqlite3_sql(sqliteStatement)).trimmedSQLStatement
+            self.statementArguments = nil 
+        } else {
+            self.key = key
+            self.row = row.copy()
+            self.sql = nil
+            self.statementArguments = nil
+        }
+    }
+    
+    
+    @usableFromInline
+    init(statement: Statement, index: Int) {
+        self.key = .columnIndex(index)
+        self.row = Row(copiedFromSQLiteStatement: statement.sqliteStatement, statement: statement)
+        self.sql = statement.sql
+        self.statementArguments = statement.arguments
+    }
+}
+
+extension RowDecodingError: CustomStringConvertible {
+    public var description: String {
+        let context = self.context
+        let row = context.row
+        var chunks: [String] = []
+        
+        if let key = context.key {
+            switch key {
+            case let .columnIndex(columnIndex):
+                let rowIndex = row.index(row.startIndex, offsetBy: columnIndex)
+                let columnName = row.columnNames[rowIndex]
+                chunks.append("column: \(String(reflecting: columnName))")
+                chunks.append("column index: \(columnIndex)")
+                
+            case let .columnName(columnName):
+                if let columnIndex = row.index(forColumn: columnName) {
+                    chunks.append("column: \(String(reflecting: columnName))")
+                    chunks.append("column index: \(columnIndex)")
+                } else {
+                    
+                }
+                
+            case .prefetchKey:
+                
+                break
+                
+            case .scope:
+                
+                break
+            }
+        }
+        
+        chunks.append("row: \(row.description)")
+        
+        if let sql = context.sql {
+            chunks.append("sql: `\(sql)`")
+        }
+        
+        if let statementArguments = context.statementArguments {
+            chunks.append("arguments: \(statementArguments)")
+        }
+        
+        return "\(context.debugDescription) - \(chunks.joined(separator: ", "))"
+    }
+}

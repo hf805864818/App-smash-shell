@@ -1,0 +1,1734 @@
+import Foundation
+import SwiftUI
+import Combine
+
+@MainActor
+class UnifiedDownloadManager: ObservableObject, @unchecked Sendable {
+    static let shared = UnifiedDownloadManager()
+
+    @Published var downloadRequests: [DownloadRequest] = []
+    @Published var completedRequests: Set<UUID> = []
+    @Published var activeDownloads: Set<UUID> = []
+    @Published var waitingDownloads: Set<UUID> = []
+
+    var sortedDownloadRequests: [DownloadRequest] {
+        downloadRequests.sorted { req1, req2 in
+            let priority1 = downloadPriority(for: req1)
+            let priority2 = downloadPriority(for: req2)
+            if priority1 != priority2 {
+                return priority1 > priority2
+            }
+            return req1.createdAt > req2.createdAt
+        }
+    }
+
+    private func downloadPriority(for request: DownloadRequest) -> Int {
+        switch request.runtime.status {
+        case .downloading, .waiting, .paused:
+            return 2
+        case .failed, .cancelled:
+            return 1
+        case .completed:
+            return 0
+        }
+    }
+
+    var maxConcurrentDownloads: Int = 3
+
+    private let downloadManager = AppStoreDownloadManager.shared
+    private let purchaseManager = PurchaseManager.shared
+
+    private var downloadQueue: [DownloadRequest] = []
+    private var reservedDestinationPaths: Set<String> = []
+    private var persistSequence = 0
+    private var requestDestinationPaths: [UUID: String] = [:]
+    private var keepAliveActive = false
+    private var keepAliveRetryAt = Date.distantPast
+    private var isInBackground = false
+    private var islandTicker: Timer?
+
+    private var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    }
+
+    private var downloadsDirectory: URL {
+        let fm = FileManager.default
+        let docs = documentsDirectory
+        let downloads = docs.appendingPathComponent("Downloads", isDirectory: true)
+        if !fm.fileExists(atPath: downloads.path) {
+            try? fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        }
+        return downloads
+    }
+
+    private func uniqueDestinationURL(bundleId: String, version: String, fallbackName: String = "") -> URL {
+        let sanitizedName = fallbackName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: String
+        if bundleId.isEmpty {
+            base = sanitizedName.isEmpty ? "App" : sanitizedName
+        } else {
+            base = bundleId
+        }
+        let baseName = "\(base)_\(version)"
+        let baseURL = downloadsDirectory.appendingPathComponent(baseName).appendingPathExtension("ipa")
+
+        return baseURL
+    }
+
+    private func relativePath(for fullPath: String) -> String {
+        let docsPath = documentsDirectory.path
+        if fullPath.hasPrefix(docsPath) {
+            return String(fullPath.dropFirst(docsPath.count + 1))
+        }
+        return (fullPath as NSString).lastPathComponent
+    }
+
+    private func fullPath(for relativePath: String) -> String {
+        documentsDirectory.appendingPathComponent(relativePath).path
+    }
+
+    private init() {
+
+        configureSessionMonitoring()
+    }
+
+    private func configureSessionMonitoring() {
+
+        Task { @MainActor in
+            restoreDownloadTasks()
+            restoreBackgroundDownloadHandlers()
+            syncDownloadStatus()
+            reconcileIslandActivities()
+            syncBackgroundKeepAlive()
+        }
+
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                self.saveDownloadTasks()
+            }
+        }
+
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                self.restoreBackgroundDownloadHandlers()
+                self.syncDownloadStatus()
+                self.saveDownloadTasks()
+                self.reconcileIslandActivities()
+                self.syncBackgroundKeepAlive()
+            }
+        }
+
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                self.isInBackground = true
+                self.syncBackgroundKeepAlive()
+            }
+        }
+
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                self.isInBackground = false
+                self.syncBackgroundKeepAlive()
+            }
+        }
+
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                self.saveDownloadTasks()
+            }
+        }
+    }
+
+    private func restoreSingleDownloadHandler(for request: DownloadRequest) {
+        let downloadId = request.id.uuidString
+
+        downloadManager.attachHandlers(
+            for: downloadId,
+            progressHandler: { downloadProgress in
+                Task { @MainActor in
+                    switch request.runtime.status {
+                    case .paused, .cancelled, .completed, .failed:
+                        return
+                    case .waiting, .downloading:
+                        break
+                    }
+
+                    request.runtime.updateProgress(
+                        completed: downloadProgress.bytesDownloaded,
+                        total: downloadProgress.totalBytes,
+                        speed: downloadProgress.speed
+                    )
+                    if request.runtime.activeConnections != downloadProgress.activeConnections {
+                        request.runtime.activeConnections = downloadProgress.activeConnections
+                    }
+
+                    switch downloadProgress.status {
+                    case .waiting:
+                        request.runtime.status = DownloadStatus.waiting
+                    case .downloading:
+                        request.runtime.status = DownloadStatus.downloading
+                    case .paused:
+                        request.runtime.status = DownloadStatus.paused
+                        request.runtime.activeConnections = 0
+                    case .completed:
+                        request.runtime.status = DownloadStatus.completed
+                    case .failed:
+                        request.runtime.status = DownloadStatus.failed
+                    case .cancelled:
+                        request.runtime.status = DownloadStatus.cancelled
+                    }
+
+                    switch downloadProgress.status {
+                    case .completed:
+                        self.reportIslandFinish(request)
+                    case .failed:
+                        self.reportIslandFail(request, cancelled: false)
+                    case .cancelled:
+                        self.reportIslandFail(request, cancelled: true)
+                    default:
+                        self.reportIslandProgress(request)
+                    }
+
+                }
+            },
+            completion: { result in
+                Task { @MainActor in
+                    switch request.runtime.status {
+                    case .completed, .failed, .cancelled, .paused:
+                        return
+                    default:
+                        break
+                    }
+
+                    switch result {
+                    case .success(let downloadResult):
+                        request.runtime.markCompleted(fileSize: self.completedFileSize(downloadResult))
+                        request.runtime.status = DownloadStatus.completed
+                        request.localFilePath = downloadResult.fileURL.path
+                        self.completedRequests.insert(request.id)
+                        self.saveDownloadTasks()
+
+                    case .failure(let error):
+                        request.runtime.error = error.localizedDescription
+                        request.runtime.status = DownloadStatus.failed
+                    }
+
+                    if request.runtime.status == .completed {
+                        self.reportIslandFinish(request)
+                    } else {
+                        self.reportIslandFail(request, cancelled: false)
+                    }
+
+                    if request.runtime.status == .completed {
+                        SoundEffects.play(.success)
+                    } else if request.runtime.status == .failed {
+                        SoundEffects.play(.error)
+                    }
+
+                    self.activeDownloads.remove(request.id)
+                    self.processNextInQueue()
+                    self.syncBackgroundKeepAlive()
+                }
+            }
+        )
+    }
+
+    private func restoreBackgroundDownloadHandlers() {
+        downloadManager.restoreBackgroundTasks(
+            progressHandler: { [weak self] downloadId, downloadProgress in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    let uuid = UUID(uuidString: downloadId)
+                    guard let request = self.downloadRequests.first(where: { $0.id.uuidString == downloadId || $0.id == uuid }) else {
+                        return
+                    }
+
+                    request.runtime.updateProgress(
+                        completed: downloadProgress.bytesDownloaded,
+                        total: downloadProgress.totalBytes,
+                        speed: downloadProgress.speed
+                    )
+                    if request.runtime.activeConnections != downloadProgress.activeConnections {
+                        request.runtime.activeConnections = downloadProgress.activeConnections
+                    }
+                    request.runtime.status = .downloading
+
+                    if !self.activeDownloads.contains(request.id) {
+                        self.activeDownloads.insert(request.id)
+                    }
+
+                    self.syncBackgroundKeepAlive()
+
+                }
+            },
+            completion: { [weak self] downloadId, result in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    let uuid = UUID(uuidString: downloadId)
+                    guard let request = self.downloadRequests.first(where: { $0.id.uuidString == downloadId || $0.id == uuid }) else {
+                        return
+                    }
+
+                    guard request.runtime.status != .completed,
+                          request.runtime.status != .failed else {
+                        return
+                    }
+
+                    switch result {
+                    case .success(let downloadResult):
+                        request.runtime.markCompleted(fileSize: self.completedFileSize(downloadResult))
+                        request.runtime.status = .completed
+                        request.localFilePath = downloadResult.fileURL.path
+                        self.completedRequests.insert(request.id)
+
+                    case .failure(let error):
+                        request.runtime.error = error.localizedDescription
+                        request.runtime.status = .failed
+                    }
+
+                    if request.runtime.status == .completed {
+                        self.reportIslandFinish(request)
+                    } else {
+                        self.reportIslandFail(request, cancelled: false)
+                    }
+
+                    if request.runtime.status == .completed {
+                        SoundEffects.play(.success)
+                    } else if request.runtime.status == .failed {
+                        SoundEffects.play(.error)
+                    }
+
+                    self.activeDownloads.remove(request.id)
+                    self.processNextInQueue()
+                    self.syncBackgroundKeepAlive()
+                    self.saveDownloadTasks()
+                }
+            }
+        )
+    }
+
+    func addDownload(
+        bundleIdentifier: String,
+        name: String,
+        version: String,
+        identifier: Int,
+        iconURL: String? = nil,
+        versionId: String? = nil,
+        price: Double? = nil,
+        currency: String? = nil,
+        isTestFlight: Bool = false
+    ) -> UUID {
+
+        if let existing = downloadRequests.first(where: {
+            $0.bundleIdentifier == bundleIdentifier
+                && $0.version == version
+                && $0.package.isTestFlight == isTestFlight
+                && (bundleIdentifier.isEmpty ? $0.name == name : true)
+        }) {
+            return existing.id
+        }
+
+        let package = DownloadArchive(
+            bundleIdentifier: bundleIdentifier,
+            name: name,
+            version: version,
+            identifier: identifier,
+            iconURL: iconURL,
+            price: price,
+            currency: currency,
+            isTestFlight: isTestFlight
+        )
+
+        let request = DownloadRequest(
+            bundleIdentifier: bundleIdentifier,
+            version: version,
+            name: name,
+            package: package,
+            versionId: versionId
+        )
+
+        downloadRequests.append(request)
+        return request.id
+    }
+
+    func deleteDownload(request: DownloadRequest) {
+        downloadManager.purgeDownloadArtifacts(downloadId: request.id.uuidString)
+        IslandActivityManager.shared.end(key: islandKey(for: request), removeSnapshot: true)
+        if let index = downloadRequests.firstIndex(where: { $0.id == request.id }) {
+            downloadRequests.remove(at: index)
+        }
+        if let queueIndex = downloadQueue.firstIndex(where: { $0.id == request.id }) {
+            downloadQueue.remove(at: queueIndex)
+        }
+        if let destPath = requestDestinationPaths[request.id] {
+            reservedDestinationPaths.remove(destPath)
+            requestDestinationPaths.removeValue(forKey: request.id)
+        }
+        if let localPath = request.localFilePath {
+            reservedDestinationPaths.remove(localPath)
+        }
+        activeDownloads.remove(request.id)
+        completedRequests.remove(request.id)
+        waitingDownloads.remove(request.id)
+        syncBackgroundKeepAlive()
+    }
+
+    func startDownload(for request: DownloadRequest) {
+        guard request.runtime.status != .completed else {
+            return
+        }
+
+        guard !activeDownloads.contains(request.id),
+              !waitingDownloads.contains(request.id) else {
+            return
+        }
+
+        if activeDownloads.count >= maxConcurrentDownloads {
+            request.runtime.status = DownloadStatus.waiting
+            waitingDownloads.insert(request.id)
+            downloadQueue.append(request)
+            syncBackgroundKeepAlive()
+            return
+        }
+
+        let wasPaused = request.runtime.status == DownloadStatus.paused
+        let savedCompletedBytes = request.runtime.completedBytes
+
+        activeDownloads.insert(request.id)
+        request.runtime.status = DownloadStatus.downloading
+        request.runtime.error = nil
+        request.runtime.isAuthFailure = false
+        request.runtime.beginTask(resumeBytes: savedCompletedBytes)
+
+        IslandActivityManager.shared.allowRecreate(key: islandKey(for: request))
+        reportIslandProgress(request)
+        syncBackgroundKeepAlive()
+
+        Task {
+            let downloadId = request.id.uuidString
+            let hasBackgroundTask = await self.downloadManager.hasBackgroundTask(for: downloadId)
+            let hasSuspendedTasks = self.downloadManager.hasSuspendedTasks(for: downloadId)
+            if hasBackgroundTask || hasSuspendedTasks || self.downloadManager.hasActiveDownload(for: downloadId) {
+                await MainActor.run {
+                    if hasSuspendedTasks || wasPaused {
+                        self.downloadManager.resumeDownload(downloadId: downloadId)
+                    }
+                    self.restoreSingleDownloadHandler(for: request)
+                }
+                return
+            }
+            guard let account = AppStore.this.selectedAccount else {
+                await MainActor.run {
+                    request.runtime.isAuthFailure = true
+                    request.runtime.error = "session_err_no_account".localized
+                    request.runtime.status = DownloadStatus.failed
+                    self.activeDownloads.remove(request.id)
+                    self.syncBackgroundKeepAlive()
+                }
+                self.processNextInQueue()
+                return
+            }
+
+            AuthenticationManager.shared.setCookies(account.cookies)
+
+            let storeAccount = Account(
+                name: account.email,
+                email: account.email,
+                firstName: account.firstName,
+                lastName: account.lastName,
+                passwordToken: account.storeResponse.passwordToken,
+                directoryServicesIdentifier: account.storeResponse.directoryServicesIdentifier,
+                dsPersonId: account.storeResponse.directoryServicesIdentifier,
+                cookies: account.cookies,
+                countryCode: account.countryCode,
+                pod: account.pod,
+                storeResponse: account.storeResponse,
+                deviceGUID: account.deviceGUID,
+                hsc: account.hsc,
+                adsid: account.adsid,
+                idmsToken: account.idmsToken,
+                kbsync: account.kbsync
+            )
+
+            let isValid = await AuthenticationManager.shared.validateAccount(storeAccount)
+            if !isValid {
+                await MainActor.run {
+                    request.runtime.isAuthFailure = true
+                    request.runtime.error = "session_err_expired".localized
+                    request.runtime.status = DownloadStatus.failed
+                    self.activeDownloads.remove(request.id)
+                    self.syncBackgroundKeepAlive()
+                }
+                self.processNextInQueue()
+                return
+            }
+
+            if request.runtime.status == DownloadStatus.cancelled || request.runtime.status == DownloadStatus.paused {
+                _ = await MainActor.run {
+                    self.activeDownloads.remove(request.id)
+                    self.syncBackgroundKeepAlive()
+                }
+                self.processNextInQueue()
+                return
+            }
+
+            let purchaseResult = await purchaseManager.purchaseAppIfNeeded(
+                appIdentifier: String(request.package.identifier),
+                account: storeAccount,
+                countryCode: account.countryCode,
+                isFree: request.package.isFree
+            )
+
+            switch purchaseResult {
+            case .success(let purchase):
+                let ownershipSongList = purchase.downloadSongList ?? []
+                var prefetchedSongList: [[String: Any]]? = nil
+                let effectiveVersionId: String?
+                if let v = request.versionId, !v.isEmpty {
+                    effectiveVersionId = v
+                    if let first = ownershipSongList.first,
+                       let ownedVersionId = Self.songVersionId(fromRawMetadata: first["metadata"]),
+                       ownedVersionId == v {
+                        prefetchedSongList = ownershipSongList
+                    }
+                } else if let first = ownershipSongList.first {
+                    prefetchedSongList = ownershipSongList
+                    effectiveVersionId = Self.songVersionId(fromRawMetadata: first["metadata"])
+                } else {
+                    do {
+                        let dlResp = try await StoreRequest.shared.download(
+                            appIdentifier: String(request.package.identifier),
+                            account: storeAccount,
+                            appVersion: nil
+                        )
+                        if let firstSong = dlResp.songList.first {
+                            let latestId = firstSong.metadata.softwareVersionExternalIdentifier
+                            effectiveVersionId = latestId.isEmpty ? nil : latestId
+                        } else {
+                            effectiveVersionId = nil
+                        }
+                    } catch {
+                        effectiveVersionId = nil
+                    }
+                }
+
+                if effectiveVersionId != request.versionId {
+                    request.versionId = effectiveVersionId
+                }
+
+                if request.runtime.status == DownloadStatus.cancelled || request.runtime.status == DownloadStatus.paused {
+                    _ = await MainActor.run { self.activeDownloads.remove(request.id) }
+                    self.processNextInQueue()
+                    return
+                }
+
+                proceedWithDownload(
+                    for: request,
+                    storeAccount: storeAccount,
+                    prefetchedSongList: prefetchedSongList
+                )
+            case .failure(let error):
+                await MainActor.run {
+                    request.runtime.error = error.localizedDescription
+                    request.runtime.status = DownloadStatus.failed
+                    self.activeDownloads.remove(request.id)
+                    self.syncBackgroundKeepAlive()
+                }
+                self.processNextInQueue()
+            }
+        }
+    }
+
+    private static func songVersionId(fromRawMetadata metadata: Any?) -> String? {
+        guard let metadataDict = metadata as? [String: Any] else { return nil }
+        let raw = metadataDict["softwareVersionExternalIdentifier"]
+        if let n = raw as? Int { return String(n) }
+        if let n = raw as? Int64 { return String(n) }
+        if let s = raw as? String, !s.isEmpty { return s }
+        return nil
+    }
+
+    private func proceedWithDownload(
+        for request: DownloadRequest,
+        storeAccount: Account,
+        prefetchedSongList: [[String: Any]]? = nil
+    ) {
+        let bundleId = request.package.bundleIdentifier
+        let version = request.version
+        let destinationURL = uniqueDestinationURL(
+            bundleId: bundleId,
+            version: version,
+            fallbackName: request.package.name
+        )
+
+        reservedDestinationPaths.insert(destinationURL.path)
+        requestDestinationPaths[request.id] = destinationURL.path
+
+        downloadManager.downloadApp(
+            appIdentifier: String(request.package.identifier),
+            account: storeAccount,
+            destinationURL: destinationURL,
+            appVersion: request.versionId,
+            downloadId: request.id.uuidString,
+            prefetchedSongList: prefetchedSongList,
+            maxConnections: request.maxConnections,
+            progressHandler: { downloadProgress in
+                Task { @MainActor in
+                    switch request.runtime.status {
+                    case .paused, .cancelled, .completed, .failed:
+                        return
+                    case .waiting, .downloading:
+                        break
+                    }
+
+                    request.runtime.updateProgress(
+                        completed: downloadProgress.bytesDownloaded,
+                        total: downloadProgress.totalBytes,
+                        speed: downloadProgress.speed
+                    )
+                    if request.runtime.activeConnections != downloadProgress.activeConnections {
+                        request.runtime.activeConnections = downloadProgress.activeConnections
+                    }
+
+                    switch downloadProgress.status {
+                    case .waiting:
+                        request.runtime.status = DownloadStatus.waiting
+                    case .downloading:
+                        request.runtime.status = DownloadStatus.downloading
+                    case .paused:
+                        request.runtime.status = DownloadStatus.paused
+                        request.runtime.activeConnections = 0
+                    case .completed:
+                        request.runtime.status = DownloadStatus.completed
+                    case .failed:
+                        request.runtime.status = DownloadStatus.failed
+                    case .cancelled:
+                        request.runtime.status = DownloadStatus.cancelled
+                    }
+
+                    switch downloadProgress.status {
+                    case .completed:
+                        self.reportIslandFinish(request)
+                    case .failed:
+                        self.reportIslandFail(request, cancelled: false)
+                    case .cancelled:
+                        self.reportIslandFail(request, cancelled: true)
+                    default:
+                        self.reportIslandProgress(request)
+                    }
+
+                }
+            },
+            completion: { result in
+                Task { @MainActor in
+                    guard request.runtime.status != .completed,
+                          request.runtime.status != .failed else {
+                        return
+                    }
+
+                    switch result {
+                    case .success(let downloadResult):
+
+                        request.runtime.markCompleted(fileSize: self.completedFileSize(downloadResult))
+                        request.runtime.status = DownloadStatus.completed
+
+                        request.localFilePath = downloadResult.fileURL.path
+                        self.completedRequests.insert(request.id)
+                        self.reservedDestinationPaths.remove(downloadResult.fileURL.path)
+                        self.requestDestinationPaths.removeValue(forKey: request.id)
+
+                        self.saveDownloadTasks()
+
+                    case .failure(let error):
+                        self.reservedDestinationPaths.remove(destinationURL.path)
+                        self.requestDestinationPaths.removeValue(forKey: request.id)
+                        request.runtime.error = error.localizedDescription
+                        request.runtime.status = DownloadStatus.failed
+                    }
+
+                    if request.runtime.status == .completed {
+                        self.reportIslandFinish(request)
+                    } else {
+                        self.reportIslandFail(request, cancelled: false)
+                    }
+
+                    if request.runtime.status == .completed {
+                        SoundEffects.play(.success)
+                    } else if request.runtime.status == .failed {
+                        SoundEffects.play(.error)
+                    }
+
+                    self.activeDownloads.remove(request.id)
+                    self.processNextInQueue()
+                    self.syncBackgroundKeepAlive()
+                }
+            }
+        )
+    }
+
+    private func completedFileSize(_ result: DownloadResult) -> Int64 {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: result.fileURL.path)
+        if let size = (attributes?[.size] as? NSNumber)?.int64Value, size > 0 {
+            return size
+        }
+        return result.fileSize
+    }
+
+    private func processNextInQueue() {
+        guard !downloadQueue.isEmpty else { return }
+        guard activeDownloads.count < maxConcurrentDownloads else { return }
+
+        let nextRequest = downloadQueue.removeFirst()
+        waitingDownloads.remove(nextRequest.id)
+
+        startDownload(for: nextRequest)
+    }
+
+    func cancelDownload(request: DownloadRequest) {
+        SoundEffects.play(.fall)
+        if let index = downloadQueue.firstIndex(where: { $0.id == request.id }) {
+            downloadQueue.remove(at: index)
+        }
+        waitingDownloads.remove(request.id)
+
+        if activeDownloads.contains(request.id) {
+            if request.package.isTestFlight {
+                TestFlightDownloadManager.shared.cancelUnifiedDownload(taskID: request.id)
+            } else {
+                downloadManager.cancelDownload(downloadId: request.id.uuidString)
+            }
+            activeDownloads.remove(request.id)
+            processNextInQueue()
+        } else {
+            if request.package.isTestFlight {
+                TestFlightDownloadManager.shared.cancelUnifiedDownload(taskID: request.id)
+            } else {
+                downloadManager.cancelDownload(downloadId: request.id.uuidString)
+            }
+        }
+
+        request.runtime.status = DownloadStatus.cancelled
+        request.runtime.activeConnections = 0
+        request.runtime.error = nil
+        request.runtime.isAuthFailure = false
+        reportIslandFail(request, cancelled: true)
+        saveDownloadTasks()
+        syncBackgroundKeepAlive()
+    }
+
+    func pauseDownload(request: DownloadRequest) {
+        SoundEffects.play(.fall)
+        if waitingDownloads.contains(request.id) {
+            if let index = downloadQueue.firstIndex(where: { $0.id == request.id }) {
+                downloadQueue.remove(at: index)
+            }
+            waitingDownloads.remove(request.id)
+            request.runtime.status = DownloadStatus.paused
+            request.runtime.activeConnections = 0
+            reportIslandProgress(request)
+            saveDownloadTasks()
+            syncBackgroundKeepAlive()
+            return
+        }
+
+        if request.package.isTestFlight {
+            guard request.runtime.status == DownloadStatus.downloading else { return }
+            TestFlightDownloadManager.shared.pauseUnifiedDownload(taskID: request.id)
+            request.runtime.status = DownloadStatus.paused
+            request.runtime.activeConnections = 0
+            request.runtime.pauseTransfer()
+            activeDownloads.remove(request.id)
+            reportIslandProgress(request)
+            saveDownloadTasks()
+            syncBackgroundKeepAlive()
+            return
+        }
+
+        if activeDownloads.contains(request.id) {
+            downloadManager.pauseDownload(downloadId: request.id.uuidString)
+            request.runtime.status = DownloadStatus.paused
+            request.runtime.activeConnections = 0
+            request.runtime.pauseTransfer()
+            activeDownloads.remove(request.id)
+            reportIslandProgress(request)
+            processNextInQueue()
+            saveDownloadTasks()
+            syncBackgroundKeepAlive()
+        }
+    }
+
+    func resumeDownload(request: DownloadRequest) {
+        SoundEffects.play(.rise)
+        guard request.runtime.status == DownloadStatus.paused ||
+              request.runtime.status == DownloadStatus.failed ||
+              request.runtime.status == DownloadStatus.cancelled else { return }
+
+        request.runtime.error = nil
+        request.runtime.isAuthFailure = false
+        if request.package.isTestFlight {
+            request.runtime.status = .downloading
+            request.runtime.resumeTransfer()
+            activeDownloads.insert(request.id)
+            reportIslandProgress(request)
+            syncBackgroundKeepAlive()
+            TestFlightDownloadManager.shared.resumeUnifiedDownload(
+                taskID: request.id,
+                bundle: request.package.bundleIdentifier
+            )
+            return
+        }
+        startDownload(for: request)
+    }
+
+    func beginTestFlightTask(taskID: UUID) {
+        guard let request = downloadRequests.first(where: { $0.id == taskID }) else { return }
+        activeDownloads.insert(taskID)
+        IslandActivityManager.shared.allowRecreate(key: islandKey(for: request))
+        reportIslandProgress(request)
+        syncBackgroundKeepAlive()
+    }
+
+    func finishTestFlightTask(taskID: UUID) {
+        guard let request = downloadRequests.first(where: { $0.id == taskID }) else { return }
+        activeDownloads.remove(taskID)
+        reportIslandFinish(request)
+        processNextInQueue()
+        syncBackgroundKeepAlive()
+    }
+
+    func failTestFlightTask(taskID: UUID) {
+        guard let request = downloadRequests.first(where: { $0.id == taskID }) else { return }
+        activeDownloads.remove(taskID)
+        reportIslandFail(request, cancelled: false)
+        processNextInQueue()
+        syncBackgroundKeepAlive()
+    }
+
+    private func syncBackgroundKeepAlive() {
+        let isBusy = !activeDownloads.isEmpty || !waitingDownloads.isEmpty
+
+        if keepAliveActive, !isBusy || !isInBackground || !InstallKeepAlive.shared.isActive {
+            keepAliveActive = false
+            keepAliveRetryAt = Date().addingTimeInterval(30)
+            InstallKeepAlive.shared.stop("download")
+        }
+
+        if isBusy, isInBackground, !keepAliveActive, Date() >= keepAliveRetryAt {
+            keepAliveActive = true
+            InstallKeepAlive.shared.start("download")
+        }
+
+        if isBusy {
+            startIslandTicker()
+            syncIslandProgress()
+        } else {
+            stopIslandTicker()
+        }
+    }
+
+    private func reportIslandProgress(_ request: DownloadRequest) {
+        guard request.runtime.status != .completed else { return }
+
+        let status: String
+        let phase: String
+        switch request.runtime.status {
+        case .waiting:
+            status = "running"
+            phase = "download_waiting".localized
+        case .paused:
+            status = "paused"
+            phase = "download_paused".localized
+        case .failed:
+            status = "failed"
+            phase = "failed".localized
+        case .cancelled:
+            status = "cancelled"
+            phase = "decrypt_state_cancelled".localized
+        default:
+            status = "running"
+            phase = "downloading".localized
+        }
+
+        IslandActivityManager.shared.start(
+            key: islandKey(for: request),
+            kind: IslandTaskKind.download,
+            title: request.package.name,
+            phase: phase,
+            detail: request.runtime.speed,
+            progress: request.runtime.progressValue,
+            remaining: Self.islandRemaining(request.runtime.remainingTime),
+            status: status
+        )
+    }
+
+    private func reportIslandFinish(_ request: DownloadRequest) {
+        IslandActivityManager.shared.finish(key: islandKey(for: request), detail: request.package.name)
+    }
+
+    private func reportIslandFail(_ request: DownloadRequest, cancelled: Bool) {
+        IslandActivityManager.shared.fail(
+            key: islandKey(for: request),
+            reason: cancelled ? "" : (request.runtime.error ?? ""),
+            cancelled: cancelled
+        )
+    }
+
+    private func reconcileIslandActivities() {
+        let keys = Set(downloadRequests.map { islandKey(for: $0) })
+        IslandActivityManager.shared.endOrphanedDownloadActivities(validKeys: keys)
+
+        for request in downloadRequests {
+            let key = islandKey(for: request)
+            guard IslandActivityManager.shared.hasActivity(key: key) else { continue }
+            switch request.runtime.status {
+            case .completed:
+                IslandActivityManager.shared.finish(key: key)
+            case .failed:
+                IslandActivityManager.shared.fail(key: key, reason: request.runtime.error ?? "")
+            case .cancelled:
+                IslandActivityManager.shared.fail(key: key, reason: "", cancelled: true)
+            default:
+                reportIslandProgress(request)
+            }
+        }
+    }
+
+    private func startIslandTicker() {
+        guard islandTicker == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.syncIslandProgress() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        islandTicker = timer
+    }
+
+    private func stopIslandTicker() {
+        islandTicker?.invalidate()
+        islandTicker = nil
+    }
+
+    private func syncIslandProgress() {
+        for request in downloadRequests where activeDownloads.contains(request.id) {
+            reportIslandProgress(request)
+        }
+    }
+
+    private func islandKey(for request: DownloadRequest) -> String {
+        IslandTaskKey.download(request.id)
+    }
+
+    private static func islandRemaining(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "" }
+        return islandDurationString(Int32(seconds.rounded()))
+    }
+
+    var queuePosition: (Int, Int) {
+        let waiting = downloadQueue.count
+        let active = activeDownloads.count
+        return (active, waiting)
+    }
+}
+
+struct DownloadArchive {
+    let bundleIdentifier: String
+    let name: String
+    let version: String
+    let identifier: Int
+    let iconURL: String?
+    let description: String?
+    let price: Double?
+    let currency: String?
+    let isTestFlight: Bool
+
+    var isFree: Bool { (price ?? 0.0) == 0.0 }
+
+    init(bundleIdentifier: String, name: String, version: String, identifier: Int = 0, iconURL: String? = nil, description: String? = nil, price: Double? = nil, currency: String? = nil, isTestFlight: Bool = false) {
+        self.bundleIdentifier = bundleIdentifier
+        self.name = name
+        self.version = version
+        self.identifier = identifier
+        self.iconURL = iconURL
+        self.description = description
+        self.price = price
+        self.currency = currency
+        self.isTestFlight = isTestFlight
+    }
+}
+
+class DownloadRuntime: ObservableObject {
+    struct SpeedSample: Sendable, Codable {
+        let time: TimeInterval
+        let bytes: Int64
+        let speed: Double
+        var elapsed: TimeInterval? = nil
+    }
+
+    @Published var status: DownloadStatus = DownloadStatus.waiting {
+        didSet { if oldValue != status { persistCurve(force: true) } }
+    }
+    @Published var speed: String = ""
+    @Published var error: String?
+    @Published var isAuthFailure: Bool = false
+    @Published var activeConnections: Int = 0
+    @Published private(set) var metrics = DownloadMetrics()
+
+    var curveIdentifier: String?
+    private(set) var speedSamples: [SpeedSample] = []
+    private var sessionStartBytes: Int64 = 0
+    private var activeSeconds: TimeInterval = 0
+    private var lastTick: TimeInterval?
+    private var lastBytes: Int64 = 0
+    private var lastSampleElapsed: TimeInterval = 0
+    private var emaSpeed: Double = 0
+    private var peakSpeed: Double = 0
+    private var sessionActive = false
+    private var hasStarted = false
+    private var samplesSincePersist = 0
+
+    var completedBytes: Int64 { metrics.completedBytes }
+    var totalBytes: Int64 { metrics.totalBytes }
+    var progressValue: Double { metrics.progress }
+    var bytesPerSecond: Double { metrics.instantSpeed }
+    var remainingTime: TimeInterval { metrics.remainingTime }
+    var isSessionStarted: Bool { hasStarted }
+
+    @MainActor
+    func applyStoredSamples(_ list: [SpeedSample]) {
+        guard !hasStarted, speedSamples.isEmpty, !list.isEmpty else { return }
+        speedSamples = list
+        if let first = list.first, let last = list.last {
+            let firstElapsed = first.elapsed ?? 0
+            let lastElapsed = last.elapsed ?? 0
+            activeSeconds = max(0, lastElapsed)
+            peakSpeed = list.map { max(0, $0.speed) }.max() ?? 0
+            var next = metrics
+            next.elapsed = activeSeconds
+            next.peakSpeed = peakSpeed
+            if lastElapsed > firstElapsed, last.bytes > first.bytes {
+                next.averageSpeed = Double(last.bytes - first.bytes) / (lastElapsed - firstElapsed)
+            }
+            metrics = next
+        }
+        objectWillChange.send()
+    }
+
+    @MainActor
+    func beginTask(resumeBytes: Int64) {
+        let resume = max(0, resumeBytes)
+        hasStarted = true
+        sessionActive = false
+        sessionStartBytes = resume
+        activeSeconds = 0
+        lastTick = nil
+        lastBytes = resume
+        lastSampleElapsed = 0
+        emaSpeed = 0
+        peakSpeed = 0
+        speedSamples.removeAll()
+        speed = ""
+        let total = resume > 0 ? metrics.totalBytes : 0
+        metrics = DownloadMetrics(completedBytes: resume, totalBytes: total)
+    }
+
+    @MainActor
+    func pauseTransfer() {
+        sessionActive = false
+        speed = ""
+        var next = metrics
+        next.instantSpeed = 0
+        next.averageSpeed = averageSpeed(for: next)
+        next.remainingTime = 0
+        emaSpeed = 0
+        if next != metrics { metrics = next }
+    }
+
+    @MainActor
+    func resumeTransfer() {
+        sessionActive = false
+        lastTick = nil
+        lastBytes = metrics.completedBytes
+    }
+
+    @MainActor
+    func restoreMetrics(completed: Int64, total: Int64, speedText: String) {
+        let completedValue = max(0, completed)
+        let totalValue = max(0, total)
+        sessionActive = false
+        sessionStartBytes = completedValue
+        activeSeconds = 0
+        lastTick = nil
+        lastBytes = completedValue
+        lastSampleElapsed = 0
+        emaSpeed = 0
+        peakSpeed = 0
+        var next = DownloadMetrics(completedBytes: completedValue, totalBytes: totalValue)
+        next.elapsed = metrics.elapsed
+        next.peakSpeed = metrics.peakSpeed
+        next.averageSpeed = metrics.averageSpeed
+        metrics = next
+        speed = speedText
+    }
+
+    @MainActor
+    func updateProgress(completed: Int64, total: Int64, speed: Double = 0) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let completedValue = max(0, completed)
+        let totalValue = max(0, total)
+
+        if !sessionActive {
+            sessionActive = true
+            lastTick = now
+            lastBytes = completedValue
+            if activeSeconds == 0 && sessionStartBytes > completedValue {
+                sessionStartBytes = completedValue
+            }
+        }
+
+        let dt = lastTick.map { now - $0 } ?? 0
+        let delta = completedValue - lastBytes
+        if dt >= 0.05, dt <= 8, delta >= 0 {
+            activeSeconds += dt
+            let measured = Double(delta) / dt
+            let candidate = speed > 0 ? speed : measured
+            if candidate.isFinite, candidate >= 0 {
+                if speed > 0 {
+                    emaSpeed = candidate
+                } else if emaSpeed > 0 {
+                    emaSpeed = emaSpeed * 0.72 + candidate * 0.28
+                } else {
+                    emaSpeed = candidate
+                }
+                peakSpeed = max(peakSpeed, emaSpeed)
+            }
+            lastTick = now
+            lastBytes = completedValue
+        } else if dt > 8 || delta < 0 {
+            lastTick = now
+            lastBytes = completedValue
+            emaSpeed = max(0, speed)
+        }
+
+        let shouldSample = activeSeconds - lastSampleElapsed >= 0.25 || speedSamples.isEmpty
+        if shouldSample {
+            speedSamples.append(SpeedSample(
+                time: Date().timeIntervalSince1970,
+                bytes: completedValue,
+                speed: max(0, emaSpeed),
+                elapsed: activeSeconds
+            ))
+            lastSampleElapsed = activeSeconds
+            let overflow = speedSamples.count - 4000
+            if overflow > 0 {
+                speedSamples.removeFirst(overflow)
+            }
+        }
+
+        var next = DownloadMetrics(
+            completedBytes: completedValue,
+            totalBytes: totalValue > 0 ? totalValue : metrics.totalBytes,
+            instantSpeed: emaSpeed,
+            peakSpeed: peakSpeed,
+            elapsed: activeSeconds
+        )
+        next.averageSpeed = averageSpeed(for: next)
+        next.remainingTime = remainingTime(for: next)
+        if next != metrics { metrics = next }
+
+        let speedText = emaSpeed > 0 ? TransferFormat.speed(emaSpeed) : ""
+        if self.speed != speedText { self.speed = speedText }
+
+        if shouldSample {
+            persistCurve()
+        }
+    }
+
+    @MainActor
+    func markCompleted(fileSize: Int64) {
+        let downloadBytes = metrics.completedBytes
+        let knownTotal = max(downloadBytes, metrics.totalBytes)
+        let finalTotal = knownTotal > 0 ? knownTotal : max(fileSize, 1)
+        let lastSpeed = emaSpeed
+        if finalTotal > (speedSamples.last?.bytes ?? 0) {
+            speedSamples.append(SpeedSample(
+                time: Date().timeIntervalSince1970,
+                bytes: finalTotal,
+                speed: max(0, lastSpeed),
+                elapsed: activeSeconds
+            ))
+        }
+        emaSpeed = 0
+        speed = ""
+        var next = DownloadMetrics(
+            completedBytes: finalTotal,
+            totalBytes: finalTotal,
+            peakSpeed: peakSpeed,
+            elapsed: activeSeconds
+        )
+        next.averageSpeed = averageSpeed(for: next, fallback: lastSpeed)
+        if next != metrics { metrics = next }
+    }
+
+    private func averageSpeed(for metrics: DownloadMetrics, fallback: Double? = nil) -> Double {
+        guard activeSeconds > 0.5 else { return fallback ?? emaSpeed }
+        let delta = metrics.completedBytes - sessionStartBytes
+        guard delta > 0 else { return 0 }
+        return Double(delta) / activeSeconds
+    }
+
+    private func remainingTime(for metrics: DownloadMetrics) -> TimeInterval {
+        let remaining = Double(max(0, metrics.totalBytes - metrics.completedBytes))
+        guard remaining > 0 else { return 0 }
+        let base = metrics.averageSpeed > 0 ? metrics.averageSpeed : emaSpeed
+        guard base > 1 else { return 0 }
+        return remaining / base
+    }
+
+    private func persistCurve(force: Bool = false) {
+        guard let curveIdentifier, !speedSamples.isEmpty else { return }
+        samplesSincePersist += 1
+        guard force || samplesSincePersist >= 40 else { return }
+        samplesSincePersist = 0
+        let snapshot = speedSamples
+        Task.detached(priority: .utility) {
+            await SpeedCurveStore.shared.save(id: curveIdentifier, samples: snapshot)
+        }
+    }
+}
+
+enum DownloadStatus: String, Codable {
+    case waiting
+    case downloading
+    case paused
+    case completed
+    case failed
+    case cancelled
+}
+
+class DownloadRequest: Identifiable, ObservableObject, Equatable, @unchecked Sendable {
+    let id: UUID
+    let bundleIdentifier: String
+    let version: String
+    let name: String
+    var createdAt: Date
+    let package: DownloadArchive
+    var versionId: String?
+    @Published var localFilePath: String?
+    @Published var maxConnections: Int
+
+    private var cancellables: Set<AnyCancellable> = []
+    @Published var runtime: DownloadRuntime { didSet { bindRuntime() } }
+
+    var iconURL: String? {
+        return package.iconURL
+    }
+
+    var isTestFlight: Bool {
+        package.isTestFlight
+            || localFilePath?.contains("/TestFlight/") == true
+            || localFilePath?.hasPrefix("TestFlight/") == true
+    }
+
+    var identifier: Int {
+        return package.identifier
+    }
+
+    init(id: UUID = UUID(), bundleIdentifier: String, version: String, name: String, package: DownloadArchive,
+         versionId: String? = nil, maxConnections: Int? = nil) {
+        self.id = id
+        self.bundleIdentifier = bundleIdentifier
+        self.version = version
+        self.name = name
+        self.createdAt = Date()
+        self.package = package
+        self.versionId = versionId
+        self.maxConnections = DownloadConnectionSettings.clamp(maxConnections ?? DownloadConnectionSettings.defaultValue)
+        self.runtime = DownloadRuntime()
+        self.runtime.curveIdentifier = id.uuidString
+        let curveID = id.uuidString
+        let runtime = self.runtime
+        Task { @MainActor in
+            let stored = await SpeedCurveStore.shared.load(id: curveID)
+            runtime.applyStoredSamples(stored)
+        }
+
+        bindRuntime()
+    }
+
+    private func bindRuntime() {
+        cancellables.removeAll()
+        runtime.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+    }
+
+    var hint: String {
+        if let error = runtime.error {
+            return error
+        }
+        return switch runtime.status {
+        case DownloadStatus.waiting:
+            "download_waiting".localized
+        case DownloadStatus.downloading:
+            [
+                String(Int(runtime.progressValue * 100)) + "%",
+                runtime.speed.isEmpty ? "" : runtime.speed,
+            ]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        case DownloadStatus.paused:
+            "download_paused".localized
+        case DownloadStatus.completed:
+            "download_completed".localized
+        case DownloadStatus.failed:
+            "download_failed".localized
+        case DownloadStatus.cancelled:
+            "status_cancelled".localized
+        }
+    }
+
+    static func == (lhs: DownloadRequest, rhs: DownloadRequest) -> Bool {
+        return lhs.id == rhs.id
+    }
+}
+
+extension UnifiedDownloadManager {
+
+    nonisolated private static let persistenceQueue = DispatchQueue(label: "download.persistence", qos: .utility)
+    nonisolated(unsafe) private static var lastPersistedSequence = 0
+
+    func saveDownloadTasks() {
+        persistSequence += 1
+        let sequence = persistSequence
+
+        let saveData = DownloadTasksSaveData(
+            downloadRequests: downloadRequests.map { request in
+                DownloadRequestSaveData(
+                    id: request.id,
+                    bundleIdentifier: request.bundleIdentifier,
+                    version: request.version,
+                    name: request.name,
+                    package: request.package,
+                    versionId: request.versionId,
+                    runtime: DownloadRuntimeSaveData(
+                        status: request.runtime.status,
+                        progressValue: request.runtime.progressValue,
+                        error: request.runtime.error,
+                        speed: request.runtime.speed,
+                        localFilePath: request.localFilePath.map { relativePath(for: $0) },
+                        completedBytes: request.runtime.completedBytes,
+                        totalBytes: request.runtime.totalBytes
+                    ),
+                    createdAt: request.createdAt,
+                    maxConnections: request.maxConnections
+                )
+            },
+            completedRequests: Array(completedRequests),
+            activeDownloads: Array(activeDownloads),
+            waitingDownloads: Array(waitingDownloads),
+            queueOrder: downloadQueue.map { $0.id }
+        )
+
+        Self.persistenceQueue.async {
+            guard sequence > Self.lastPersistedSequence else { return }
+            Self.lastPersistedSequence = sequence
+            if DownloadStore.shared.isAvailable {
+                DownloadStore.shared.save(saveData)
+            } else {
+                Self.saveLegacy(saveData)
+            }
+        }
+    }
+
+    nonisolated private static func saveLegacy(_ saveData: DownloadTasksSaveData) {
+        guard let data = try? JSONEncoder().encode(saveData) else { return }
+        let url = tasksFileURL
+        let manager = FileManager.default
+        if manager.fileExists(atPath: url.path) {
+            let backup = url.appendingPathExtension("bak")
+            try? manager.removeItem(at: backup)
+            try? manager.copyItem(at: url, to: backup)
+        }
+        try? data.write(to: url, options: .atomic)
+        UserDefaults.standard.set(data, forKey: "DownloadTasks")
+    }
+
+    nonisolated static var tasksFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DownloadTasks.json")
+    }
+
+    static func loadPersistedTasksData() -> Data? {
+        if let stored = DownloadStore.shared.load(),
+           let data = try? JSONEncoder().encode(stored) {
+            return data
+        }
+
+        let url = tasksFileURL
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(DownloadTasksSaveData.self, from: data) {
+            DownloadStore.shared.save(decoded)
+            try? FileManager.default.moveItem(at: url, to: url.appendingPathExtension("migrated"))
+            return data
+        }
+
+        let backup = url.appendingPathExtension("bak")
+        if let data = try? Data(contentsOf: backup),
+           let decoded = try? JSONDecoder().decode(DownloadTasksSaveData.self, from: data) {
+            DownloadStore.shared.save(decoded)
+            return data
+        }
+
+        if let data = UserDefaults.standard.data(forKey: "DownloadTasks"),
+           let decoded = try? JSONDecoder().decode(DownloadTasksSaveData.self, from: data) {
+            DownloadStore.shared.save(decoded)
+            UserDefaults.standard.removeObject(forKey: "DownloadTasks")
+            return data
+        }
+
+        return nil
+    }
+
+    func restoreDownloadTasks() {
+
+        guard let data = Self.loadPersistedTasksData() else {
+            return
+        }
+
+        let saveData: DownloadTasksSaveData
+        do {
+            saveData = try JSONDecoder().decode(DownloadTasksSaveData.self, from: data)
+        } catch {
+            return
+        }
+
+        let documentsPath = documentsDirectory.path
+        let downloadsPath = downloadsDirectory.path
+        let descriptors: [(id: UUID, bundleId: String, version: String, relativePath: String?)] = saveData.downloadRequests.map {
+            ($0.id, $0.bundleIdentifier, $0.version, $0.runtime.localFilePath)
+        }
+
+        DispatchQueue.global(qos: .utility).async {
+            let resolved = Self.resolveLocalFiles(for: descriptors, documentsPath: documentsPath, downloadsPath: downloadsPath)
+            Task { @MainActor in
+                self.finishRestore(saveData: saveData, resolvedPaths: resolved)
+            }
+        }
+    }
+
+    private nonisolated static func resolveLocalFiles(
+        for descriptors: [(id: UUID, bundleId: String, version: String, relativePath: String?)],
+        documentsPath: String,
+        downloadsPath: String
+    ) -> [UUID: String?] {
+        var result: [UUID: String?] = [:]
+        let fileManager = FileManager.default
+        let libraryDir = NSSearchPathForDirectoriesInDomains(.libraryDirectory, .userDomainMask, true).first
+        let cachesDir = NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first
+        let appSupportDir = NSSearchPathForDirectoriesInDomains(.applicationSupportDirectory, .userDomainMask, true).first
+
+        let searchDirectories: [URL] = [
+            URL(fileURLWithPath: downloadsPath),
+            URL(fileURLWithPath: documentsPath),
+            libraryDir.map { URL(fileURLWithPath: $0) },
+            cachesDir.map { URL(fileURLWithPath: $0) },
+            appSupportDir.map { URL(fileURLWithPath: $0).appendingPathComponent("Downloads") },
+            appSupportDir.map { URL(fileURLWithPath: $0) }
+        ].compactMap { $0 }
+
+        for desc in descriptors {
+            guard let relativePath = desc.relativePath else {
+                result[desc.id] = nil
+                continue
+            }
+
+            let fullPath = (documentsPath as NSString).appendingPathComponent(relativePath)
+            var resolvedPath: String? = nil
+
+            if fileManager.fileExists(atPath: fullPath) {
+                resolvedPath = fullPath
+            } else {
+                let fileName = (relativePath as NSString).lastPathComponent
+                let standardFileName = "\(desc.bundleId)_\(desc.version).ipa"
+                let searchFileNames = [fileName, standardFileName]
+
+                for dir in searchDirectories {
+                    for fname in searchFileNames {
+                        let candidate = dir.appendingPathComponent(fname).path
+                        if fileManager.fileExists(atPath: candidate) {
+                            resolvedPath = candidate
+                            break
+                        }
+                    }
+                    if resolvedPath != nil { break }
+                }
+
+                if resolvedPath == nil {
+                    for dir in searchDirectories {
+                        guard let enumerator = fileManager.enumerator(
+                            at: dir,
+                            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                        ) else { continue }
+
+                        for case let url as URL in enumerator {
+                            guard url.pathExtension.lowercased() == "ipa" else { continue }
+                            let matchByName = searchFileNames.contains(url.lastPathComponent)
+                            let matchById = url.lastPathComponent.contains(desc.bundleId) && url.lastPathComponent.contains(desc.version)
+                            if matchByName || matchById {
+                                resolvedPath = url.path
+                                break
+                            }
+                        }
+                        if resolvedPath != nil { break }
+                    }
+                }
+            }
+
+            result[desc.id] = resolvedPath
+        }
+
+        return result
+    }
+
+    private func finishRestore(saveData: DownloadTasksSaveData, resolvedPaths: [UUID: String?]) {
+        var restoredRequests: [DownloadRequest] = []
+        var seenKeys = Set<String>()
+
+        for saveRequest in saveData.downloadRequests {
+            let key = "\(saveRequest.bundleIdentifier)|\(saveRequest.version)"
+            if seenKeys.contains(key) {
+                continue
+            }
+            seenKeys.insert(key)
+
+            let request = DownloadRequest(
+                id: saveRequest.id,
+                bundleIdentifier: saveRequest.bundleIdentifier,
+                version: saveRequest.version,
+                name: saveRequest.name,
+                package: saveRequest.package,
+                versionId: saveRequest.versionId,
+                maxConnections: saveRequest.maxConnections
+            )
+
+            request.runtime.status = saveRequest.runtime.status
+            request.runtime.error = saveRequest.runtime.error
+            request.runtime.restoreMetrics(
+                completed: saveRequest.runtime.completedBytes ?? 0,
+                total: saveRequest.runtime.totalBytes ?? 0,
+                speedText: saveRequest.runtime.speed
+            )
+            request.createdAt = saveRequest.createdAt
+
+            if let resolved = resolvedPaths[saveRequest.id], let path = resolved {
+                request.localFilePath = path
+            } else {
+                request.localFilePath = nil
+                if request.runtime.status == .completed {
+                    request.runtime.status = .cancelled
+                    request.runtime.error = "dl_err_local_file_missing".localized
+                }
+            }
+
+            if request.runtime.status == .completed, request.runtime.totalBytes == 0,
+               let path = request.localFilePath {
+                let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+                if let size = (attributes?[.size] as? NSNumber)?.int64Value, size > 0 {
+                    request.runtime.restoreMetrics(completed: size, total: size, speedText: "")
+                }
+            }
+
+            restoredRequests.append(request)
+        }
+
+        let preexisting = downloadRequests.filter { request in
+            !restoredRequests.contains(where: { $0.id == request.id })
+        }
+        downloadRequests = preexisting + restoredRequests
+
+        completedRequests = Set(saveData.completedRequests)
+        let savedActive = Set(saveData.activeDownloads)
+        let savedWaiting = Set(saveData.waitingDownloads ?? [])
+
+        var newActive: Set<UUID> = []
+        var newWaiting: Set<UUID> = []
+
+        for request in downloadRequests {
+            if completedRequests.contains(request.id) {
+                if request.localFilePath != nil {
+                    request.runtime.status = .completed
+                } else {
+                    completedRequests.remove(request.id)
+                    request.runtime.status = .cancelled
+                    request.runtime.error = "dl_err_local_file_missing".localized
+                }
+            } else if savedActive.contains(request.id) {
+                request.runtime.status = .downloading
+                newActive.insert(request.id)
+            } else if savedWaiting.contains(request.id) {
+                request.runtime.status = .waiting
+                newWaiting.insert(request.id)
+            }
+        }
+
+        activeDownloads = newActive.union(activeDownloads)
+        waitingDownloads = newWaiting.union(waitingDownloads)
+
+        if let queueOrder = saveData.queueOrder {
+            downloadQueue = queueOrder.compactMap { requestId in
+                downloadRequests.first(where: { $0.id == requestId && newWaiting.contains(requestId) })
+            }
+        } else {
+            downloadQueue = downloadRequests.filter { newWaiting.contains($0.id) }
+        }
+
+        syncDownloadStatus()
+    }
+
+    func syncDownloadStatus() {
+
+        Task { @MainActor in
+            let activeIds = await downloadManager.activeDownloadIds
+
+            for request in downloadRequests {
+                let hasActiveTask = activeIds.contains(request.id.uuidString)
+
+                if request.runtime.status == .downloading, !request.runtime.isSessionStarted {
+                    request.runtime.beginTask(resumeBytes: request.runtime.completedBytes)
+                }
+
+                if request.runtime.status == .downloading && !hasActiveTask && !activeDownloads.contains(request.id) {
+                    request.runtime.status = .paused
+                    request.runtime.activeConnections = 0
+                    request.runtime.pauseTransfer()
+                    activeDownloads.remove(request.id)
+                } else if request.runtime.status == .paused && hasActiveTask {
+                    request.runtime.status = .downloading
+                    activeDownloads.insert(request.id)
+                }
+            }
+
+            let validActive = activeDownloads.filter { id in
+                downloadRequests.contains(where: { $0.id == id })
+            }
+            activeDownloads = validActive
+
+            for request in downloadRequests where IslandActivityManager.shared.hasActivity(key: islandKey(for: request)) {
+                reportIslandProgress(request)
+            }
+
+            syncBackgroundKeepAlive()
+        }
+    }
+
+    func pauseAllDownloads() {
+
+        for request in downloadRequests {
+            if request.runtime.status == DownloadStatus.downloading {
+                downloadManager.pauseDownload(downloadId: request.id.uuidString)
+                request.runtime.status = DownloadStatus.paused
+                request.runtime.activeConnections = 0
+                request.runtime.pauseTransfer()
+                activeDownloads.remove(request.id)
+                reportIslandProgress(request)
+            }
+            if request.runtime.status == DownloadStatus.waiting {
+                request.runtime.status = DownloadStatus.paused
+                request.runtime.activeConnections = 0
+                waitingDownloads.remove(request.id)
+                reportIslandProgress(request)
+            }
+        }
+
+        downloadQueue.removeAll()
+
+        saveDownloadTasks()
+        syncBackgroundKeepAlive()
+    }
+
+    func resumeAllDownloads() {
+
+        let pausedRequests = downloadRequests.filter {
+            $0.runtime.status == DownloadStatus.paused
+        }
+
+        for request in pausedRequests {
+            startDownload(for: request)
+        }
+
+        saveDownloadTasks()
+    }
+}
+
+struct DownloadTasksSaveData: Codable {
+    let downloadRequests: [DownloadRequestSaveData]
+    let completedRequests: [UUID]
+    let activeDownloads: [UUID]
+    let waitingDownloads: [UUID]?
+    let queueOrder: [UUID]?
+}
+
+struct DownloadRequestSaveData: Codable {
+    let id: UUID
+    let bundleIdentifier: String
+    let version: String
+    let name: String
+    let packageIdentifier: Int
+    let packageIconURL: String?
+    let packagePrice: Double?
+    let packageCurrency: String?
+    var packageIsTestFlight: Bool?
+    let versionId: String?
+    let runtime: DownloadRuntimeSaveData
+    var createdAt: Date
+    var maxConnections: Int?
+
+    init(id: UUID, bundleIdentifier: String, version: String, name: String, package: DownloadArchive, versionId: String?, runtime: DownloadRuntimeSaveData, createdAt: Date, maxConnections: Int? = nil) {
+        self.id = id
+        self.bundleIdentifier = bundleIdentifier
+        self.version = version
+        self.name = name
+        self.packageIdentifier = package.identifier
+        self.packageIconURL = package.iconURL
+        self.packagePrice = package.price
+        self.packageCurrency = package.currency
+        self.packageIsTestFlight = package.isTestFlight
+        self.versionId = versionId
+        self.runtime = runtime
+        self.createdAt = createdAt
+        self.maxConnections = maxConnections
+    }
+
+    var package: DownloadArchive {
+        return DownloadArchive(
+            bundleIdentifier: bundleIdentifier,
+            name: name,
+            version: version,
+            identifier: packageIdentifier,
+            iconURL: packageIconURL,
+            price: packagePrice,
+            currency: packageCurrency,
+            isTestFlight: packageIsTestFlight ?? false
+        )
+    }
+}
+
+struct DownloadRuntimeSaveData: Codable {
+    let status: DownloadStatus
+    let progressValue: Double
+    let error: String?
+    let speed: String
+    let localFilePath: String?
+    var completedBytes: Int64?
+    var totalBytes: Int64?
+}

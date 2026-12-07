@@ -1,0 +1,91 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare build log
+        run: |
+          {
+            echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH"
+            xcodebuild -version 2>/dev/null || true
+          } > /tmp/app_build.log
+
+      - name: Run downloader regression (12 scenarios)
+        run: |
+          if [[ ! -f tools/download-harness/run.sh ]]; then
+            echo "::warning::仓库中缺少 tools/download-harness，跳过下载器回归；把该目录提交进仓库后此 gate 会自动生效"
+            exit 0
+          fi
+          cd tools/download-harness
+          ./run.sh
+
+      - name: Upload regression logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: regression-logs
+          path: tools/download-harness/.harness_tmp/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Select latest Xcode
+        run: |
+          LATEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$LATEST"
+
+      - name: Check SwiftPM package references
+        run: |
+          if [ ! -f tools/check_package_refs.py ]; then
+            echo "::warning::缺少 tools/check_package_refs.py，跳过包引用检查"
+            exit 0
+          fi
+          python3 tools/check_package_refs.py
+
+      - name: Cache SwiftPM dependencies
+        id: spm-cache
+        uses: actions/cache@v4
+        with:
+          path: build/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('APP.xcodeproj/project.pbxproj', 'APP.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Drop stale SwiftPM workspace state
+        if: steps.spm-cache.outputs.cache-hit != 'true'
+        run: rm -f build/SourcePackages/workspace-state.json
+
+      - name: Compile
+        run: make
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: APP
+          path: APP.ipa
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: /tmp/app_build.log
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 7
