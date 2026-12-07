@@ -36,7 +36,6 @@ enum SigningOTAInstaller {
                 guard backgroundTask != .invalid else { return }
                 UIApplication.shared.endBackgroundTask(backgroundTask)
                 backgroundTask = .invalid
-                stop()
             }
         }
 

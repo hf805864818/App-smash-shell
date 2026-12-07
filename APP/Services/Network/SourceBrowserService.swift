@@ -57,7 +57,8 @@ final class SourceBrowserService {
     static let repoWebURL = URL(string: "https://github.com/\(repoOwner)/\(repoName)")!
 
     static func fileWebURL(path: String, ref: String) -> URL {
-        URL(string: "\(repoWebURL.absoluteString)/blob/\(ref)/\(path)")!
+        let encodedRef = ref.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ref
+        return URL(string: "\(repoWebURL.absoluteString)/blob/\(encodedRef)/\(encodedPath(path))") ?? repoWebURL
     }
 
     private static let imageExtensions: Set<String> = [

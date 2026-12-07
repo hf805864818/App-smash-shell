@@ -998,7 +998,11 @@ struct DownloadView: SwiftUI.View {
             if let path = request.localFilePath {
                 IPADetailsView(
                     ipaURL: URL(fileURLWithPath: path),
-                    appName: request.package.name
+                    appName: request.package.name,
+                    storeIconURL: TFIcon.resolvedURL(
+                        storedURL: request.package.iconURL.flatMap { URL(string: $0) },
+                        appID: request.identifier > 0 ? String(request.identifier) : nil
+                    )
                 )
                 .environmentObject(themeManager)
             }
@@ -1528,7 +1532,7 @@ struct DownloadCardView: SwiftUI.View {
             topSection
 
             if shouldShowProgress {
-                KLineDownloadProgressView(
+                QuoteDownloadProgressView(
                     metrics: request.runtime.metrics,
                     status: status,
                     error: request.runtime.error,
