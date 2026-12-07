@@ -1,7 +1,14 @@
 BASEDIR = $(shell pwd)
 
+# 依赖尚未解析时（干净克隆、首次本地编译）不能传 -disableAutomaticPackageResolution，
+# 否则 xcodebuild 直接因“无法解析依赖”失败；只有 build/SourcePackages 里已有解析结果时才禁用自动解析。
+# CI 环境由流水线先解析依赖，$(CI) 非空，此分支不生效，行为与原来一致。
+SPM_STATE = $(BASEDIR)/build/SourcePackages/workspace-state.json
+
 ifeq ($(CI),)
+  ifneq ($(wildcard $(SPM_STATE)),)
     RESOLVE_FLAGS = -disableAutomaticPackageResolution
+  endif
 endif
 
 all: ipa
